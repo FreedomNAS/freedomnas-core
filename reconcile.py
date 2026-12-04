@@ -32,7 +32,7 @@ try:
     from freedomnas.config import ConfigurationManager, known_admin_groups, normalize_user
     from freedomnas.datasets import nfs_export_options, owner_group
     from freedomnas.package_manager import PackageManager, admin_groups_present, module_packages
-    from freedomnas import groupshares, netconfig, netnames, restoring, shadow, usershares, wireguard
+    from freedomnas import groupshares, loginshell, netconfig, netnames, restoring, shadow, usershares, wireguard
     from freedomnas.module_loader import ModuleLoader, ModuleLoaderException
 except ImportError:
     from engine import (  # type: ignore[no-redef]
@@ -50,6 +50,7 @@ except ImportError:
     import usershares  # type: ignore[no-redef]
     import groupshares  # type: ignore[no-redef]
     import restoring  # type: ignore[no-redef]
+    import loginshell  # type: ignore[no-redef]
     from module_loader import ModuleLoader, ModuleLoaderException  # type: ignore[no-redef]
 
 logger = logging.getLogger("FreedomNAS.Reconciler")
@@ -485,6 +486,11 @@ class ReconciliationEngine:
                         user,
                         "modify",
                     ))
+        if any(loginshell.shells(self.engine)):
+            for name, user in wanted_users.items():
+                changes.append(Change(f"login_shells.{name}", None, {
+                    "username": name, "admin": self._is_admin(user), "cli": user.get("cli", True) is not False,
+                }, "ensure"))
 
         for feature in desired.get("installed_features", []):
             if feature.get("enabled"):
@@ -636,6 +642,9 @@ class ReconciliationEngine:
                     results.extend(self._do_user_modify(change.new_value, change.old_value))
                 elif kind == "remove":
                     results.append(self._do_user_delete(path.split(".", 1)[1]))
+
+            elif path.startswith("login_shells."):
+                results.extend(self._do_login_shell(change.new_value))
 
             elif path.startswith("features."):
                 results.extend(self._do_service_enable(change.new_value["id"]))
@@ -1371,6 +1380,17 @@ class ReconciliationEngine:
                 logger.error("Failed to %s service %s: %s", action, service_name, exc)
                 results.append(ActionResult(action=f"services.{action}", params=params, target_state="failed", error=str(exc)))
         return results
+
+    def _do_login_shell(self, wanted: dict) -> List[ActionResult]:
+        """fnas-cli for administrators, the edition's shell back for those who no longer are."""
+        params = {"username": wanted["username"]}
+        try:
+            shell = loginshell.ensure(self.engine, wanted["username"], wanted["admin"], wanted["cli"])
+        except (CommandExecutionError, CommandTranslationError) as exc:
+            return [ActionResult(action="users.shell_set", params=params, target_state="failed", error=str(exc))]
+        if shell is None:
+            return []
+        return [ActionResult(action="users.shell_set", params={**params, "shell": shell}, target_state="applied")]
 
     def _do_service_boot(self, name: str, enabled: bool) -> List[ActionResult]:
         """Start a service at boot, or keep it from starting, as the WebUI chose."""

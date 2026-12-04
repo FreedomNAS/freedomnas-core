@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import loginshell
 import reconcile
 from reconcile import (
     ActionResult,
@@ -1322,3 +1323,134 @@ def test_broken_modules_are_reported_and_the_working_one_is_reconciled(tmp_path)
     assert states["good.done"][0] == "applied"
     assert states["modules.badmanifest"][0] == "failed" and "line 1 column" in states["modules.badmanifest"][1]
     assert states["modules.badimport"][0] == "failed" and "RuntimeError: boom" in states["modules.badimport"][1]
+
+
+# ---------------------------------------------------------------------------
+# Login shells: administrators log in to fnas-cli; everyone else keeps theirs
+# ---------------------------------------------------------------------------
+
+CLI = "/usr/bin/fnas-cli"
+BASH = "/bin/bash"
+
+
+@pytest.fixture
+def shells(monkeypatch, tmp_path):
+    """Accounts' current shells, and fnas-cli installed at a path that exists."""
+    have = {}
+    cli = tmp_path / "fnas-cli"
+    cli.write_text("")
+    monkeypatch.setattr(loginshell, "current", lambda name: have.get(name))
+
+    def engine(**kwargs):
+        return FakeEngine(values={("users", "cli_shell"): str(cli), ("users", "login_shell"): BASH}, **kwargs)
+    return have, str(cli), engine
+
+
+def shell_calls(engine):
+    return [(a, k) for c, a, k in engine.calls if c == "users" and a.startswith("shell_")]
+
+
+def test_an_administrator_gets_fnas_cli_registered_first(shells):
+    have, cli, make = shells
+    have["sarah"] = BASH
+    engine = make()
+    assert loginshell.ensure(engine, "sarah", admin=True) == cli
+    assert shell_calls(engine) == [("shell_register", {"shell": cli}),
+                                   ("shell_set", {"username": "sarah", "shell": cli})]
+
+
+def test_an_administrator_who_said_no_keeps_the_real_shell(shells):
+    have, cli, make = shells
+    have["sarah"] = BASH
+    engine = make()
+    assert loginshell.ensure(engine, "sarah", admin=True, cli=False) is None
+    have["sarah"] = cli
+    assert loginshell.ensure(engine, "sarah", admin=True, cli=False) == BASH
+
+
+def test_losing_the_role_gives_the_real_shell_back(shells):
+    have, cli, make = shells
+    have["carla"] = cli
+    engine = make()
+    assert loginshell.ensure(engine, "carla", admin=False) == BASH
+    assert shell_calls(engine) == [("shell_set", {"username": "carla", "shell": BASH})]
+
+
+def test_an_administrator_with_a_shell_of_their_own_keeps_it(shells):
+    have, _, make = shells
+    have["sarah"] = "/bin/fish"
+    engine = make()
+    assert loginshell.ensure(engine, "sarah", admin=True) is None
+    assert shell_calls(engine) == []
+
+
+def test_other_accounts_keep_whatever_they_have(shells):
+    have, _, make = shells
+    have["mario"] = "/usr/sbin/nologin"
+    engine = make()
+    assert loginshell.ensure(engine, "mario", admin=False) is None
+    assert shell_calls(engine) == []
+
+
+def test_nothing_happens_when_fnas_cli_is_not_installed(shells, tmp_path):
+    have, _, _ = shells
+    have["sarah"] = BASH
+    engine = FakeEngine(values={("users", "cli_shell"): str(tmp_path / "missing"), ("users", "login_shell"): BASH})
+    assert loginshell.ensure(engine, "sarah", admin=True) is None
+    assert shell_calls(engine) == []
+
+
+def test_an_edition_without_the_profile_keys_is_left_alone(shells):
+    have, _, _ = shells
+    have["sarah"] = BASH
+    engine = FakeEngine()
+    assert loginshell.ensure(engine, "sarah", admin=True) is None
+    assert not [p for p, _ in paths(diff({"users": [ADMIN]}, engine=engine)) if p.startswith("login_shells.")]
+
+
+def test_the_reconciler_plans_a_shell_for_every_configured_account(shells):
+    _, _, make = shells
+    desired = {"users": [ADMIN, {"username": "mario", "groups": []}]}
+    planned = [c for c in diff(desired, engine=make()) if c.path.startswith("login_shells.")]
+    assert [(c.path, c.new_value["admin"], c.new_value["cli"]) for c in planned] == [
+        ("login_shells.sarah", True, True), ("login_shells.mario", False, True)]
+    desired["users"][0] = {**ADMIN, "cli": False}
+    planned = [c for c in diff(desired, engine=make()) if c.path == "login_shells.sarah"]
+    assert planned[0].new_value["cli"] is False
+
+
+def test_the_reconciler_sets_the_shell_and_reports_it(shells):
+    have, cli, make = shells
+    have["sarah"] = BASH
+    engine = make()
+    results = reconciler(engine)._do_login_shell({"username": "sarah", "admin": True, "cli": True})
+    assert [(r.action, r.target_state, r.params["shell"]) for r in results] == [("users.shell_set", "applied", cli)]
+    have["sarah"] = cli
+    assert reconciler(engine)._do_login_shell({"username": "sarah", "admin": True, "cli": True}) == []
+
+
+def test_a_failing_shell_change_is_a_failed_result(shells):
+    have, _, _ = shells
+    have["sarah"] = BASH
+    engine = shells[2](failing={("users", "shell_set")})
+    results = reconciler(engine)._do_login_shell({"username": "sarah", "admin": True, "cli": True})
+    assert [(r.action, r.target_state) for r in results] == [("users.shell_set", "failed")]
+
+
+def test_every_edition_names_both_shells_and_both_actions():
+    from engine import FreedomNASEngine
+    from paths import profiles_dir
+    for edition in ("debian", "arch", "artix", "gentoo", "void", "freebsd"):
+        engine = FreedomNASEngine.for_target(edition, profile_dir=str(profiles_dir()))
+        cli = engine.get_profile_value("users", "cli_shell")
+        assert cli.endswith("/bin/fnas-cli")
+        assert engine.get_profile_value("users", "login_shell").startswith("/bin/")
+        register = engine.get_command("users", "shell_register", shell=cli)
+        assert "/etc/shells" in register and cli in register
+        assert cli in engine.get_command("users", "shell_set", username="sarah", shell=cli)
+
+
+def test_shells_are_planned_in_additive_mode_too(shells):
+    _, _, make = shells
+    planned = diff({"users": [ADMIN]}, mode=ReconcileMode.ADDITIVE, engine=make())
+    assert ("login_shells.sarah", "ensure") in paths(planned)
