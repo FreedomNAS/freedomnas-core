@@ -471,8 +471,8 @@ def test_an_administrators_group_is_recorded_as_the_admin_flag(tmp_path):
 
 def test_the_groups_that_come_with_the_role_are_not_recorded():
     from config import known_reserved_groups, normalize_user
-    assert {"docker", "libvirt"} <= known_reserved_groups()
-    assert normalize_user({"username": "a", "groups": ["libvirt", "docker", "media"], "admin": True})["groups"] == ["media"]
+    assert {"docker", "kvm"} <= known_reserved_groups()
+    assert normalize_user({"username": "a", "groups": ["kvm", "docker", "media"], "admin": True})["groups"] == ["media"]
     assert normalize_user({"username": "b", "groups": ["docker"]})["groups"] == ["docker"]
 
 

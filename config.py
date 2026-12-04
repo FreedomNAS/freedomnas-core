@@ -51,7 +51,7 @@ def known_admin_groups() -> Set[str]:
 def known_reserved_groups() -> Set[str]:
     """
     The groups administrators get with the role (`admin_groups` of every
-    package category, for every edition and init: docker, libvirt). Each
+    package category, for every edition and init: docker, kvm). Each
     gives root's power, so an administrator's entry does not name them: they
     come from `admin: true`.
     """

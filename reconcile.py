@@ -581,7 +581,7 @@ class ReconciliationEngine:
         The groups administrators join here (admin_groups_present): a
         configuration restored from another edition, or written before a
         feature was installed, does not name them. Only administrators may
-        be in them (docker and libvirt give root's power), so an account
+        be in them (docker and kvm give root's power), so an account
         that is not one is taken out.
         """
         if not users:
