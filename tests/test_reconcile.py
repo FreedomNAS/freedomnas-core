@@ -843,6 +843,14 @@ def test_a_bridge_whose_port_is_missing_is_skipped():
     assert result.target_state == "skipped" and "fnas_lan1" in result.error
 
 
+def test_a_former_port_with_no_configuration_is_left_alone():
+    engine = _with_links(FakeEngine(), '[{"ifname": "fnas_lan1"}]')
+    port = {k: v for k, v in PORT.items() if k != "master"}
+    [result] = reconciler(engine)._do_network([port])
+    assert result.target_state == "skipped" and result.error == "no configuration saved"
+    assert not [a for c, a, _ in engine.calls if c == "network" and a not in ("list_physical", "list_interfaces")]
+
+
 def _configured(engine):
     plain = engine.execute
     engine.execute = lambda c, a, **k: (

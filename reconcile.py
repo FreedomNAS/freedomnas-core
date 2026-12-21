@@ -757,6 +757,11 @@ class ReconciliationEngine:
                 continue
             if entry.get("master"):
                 continue
+            if not entry.get("config"):
+                results.append(ActionResult(action="network.interface",
+                                            params={"interface": entry["logical_name"]},
+                                            target_state="skipped", error="no configuration saved"))
+                continue
             name = (by_mac.get(str(entry.get("mac_address") or "").lower())
                     or renamed.get(entry["logical_name"], entry["logical_name"]))
             if name not in links:
