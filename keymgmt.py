@@ -309,10 +309,21 @@ class PoolUnlocker:
 
     # ---- USB zero-touch -------------------------------------------------
 
+    def _slot(self, pool_name: str, name: str) -> Optional[dict]:
+        """
+        A keyslot of this system's file for the pool, or, on a system that has
+        none yet (a reinstall, a pool brought from another NAS), of the copy
+        kept on the pool itself.
+        """
+        store = KeyslotStore(pool_name)
+        if store.exists():
+            return store.get_slot(name)
+        data = pool_keyslots(self.engine, pool_name) or {}
+        return data.get("slots", {}).get(name)
+
     def try_usb_unlock(self, pool_name: str) -> bool:
         """Scan removable media for freedomnas.key and unlock pool_name if it matches."""
-        store = KeyslotStore(pool_name)
-        slot = store.get_slot("usb")
+        slot = self._slot(pool_name, "usb")
         if slot is None:
             logger.info("No USB keyslot configured for pool %s", pool_name)
             return False
@@ -378,8 +389,7 @@ class PoolUnlocker:
         blocking forever, so firstboot.sh can still reach the WebUI (the
         pool stays locked until unlocked manually).
         """
-        store = KeyslotStore(pool_name)
-        slot = store.get_slot("passphrase")
+        slot = self._slot(pool_name, "passphrase")
         if slot is None:
             logger.info("No passphrase keyslot configured for pool %s", pool_name)
             return False
@@ -479,6 +489,10 @@ class PoolUnlocker:
             logger.error("Failed to load key for pool %s: %s", pool_name, exc)
             return False
         logger.info("Unlocked ZFS pool: %s", pool_name)
+        if not KeyslotStore(pool_name).exists():
+            data = pool_keyslots(self.engine, pool_name)
+            if data and adopt_keyslots(pool_name, data):
+                logger.info("Took the keyslots of %s from the pool", pool_name)
         publish_keyslots(self.engine, pool_name)
         return True
 

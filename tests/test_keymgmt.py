@@ -484,3 +484,21 @@ def test_an_unlocked_pool_never_mounts_its_state_dataset(paths):
     assert keymgmt.PoolUnlocker(engine)._load_raw_key("tank", os.urandom(32))
     mounts = [a for _, a, _ in engine.calls if a.startswith("mount")]
     assert mounts == ["mount_pool_auto"]
+
+
+def test_a_new_system_unlocks_with_the_slots_kept_on_the_pool_and_adopts_them(paths):
+    _, _, usb_mount = paths
+    engine = FakeEngine(removable=["/dev/sdb1"])
+    raw_key, stick = os.urandom(32), os.urandom(32)
+    data = {"pool": "vault", "slots": {"usb": keymgmt.wrap_key(raw_key, stick),
+                                       "passphrase": keymgmt.wrap_key(raw_key, b"master")}}
+    engine.properties[("vault", keymgmt.KEYSLOT_PROPERTY)] = keymgmt.encode_keyslots(data)
+    assert not keymgmt.KeyslotStore("vault").exists()
+    usb_mount.mkdir(parents=True)
+    (usb_mount / keymgmt.USB_KEY_FILENAME).write_bytes(stick)
+
+    assert keymgmt.PoolUnlocker(engine).try_usb_unlock("vault") is True
+
+    assert engine.stdin == [("load_key_prompt", raw_key)]
+    adopted = keymgmt.KeyslotStore("vault")
+    assert adopted.exists() and adopted.get_slot("passphrase") == data["slots"]["passphrase"]
