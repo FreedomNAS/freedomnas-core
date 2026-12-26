@@ -2,6 +2,7 @@
 
 import builtins
 import json
+import os
 import shlex
 import subprocess
 import time
@@ -660,8 +661,24 @@ class TestQuotingThroughARealShell:
 def test_init_system_falls_back_to_the_profile_when_nothing_is_detected(monkeypatch):
     """A container runs no init at all: the profile's declaration decides."""
     engine = FreedomNASEngine.for_target("debian", profile_dir=PROFILES_DIR)
-    monkeypatch.setattr(Path, "exists", lambda self: False)
+    monkeypatch.setattr(os.path, "exists", lambda path: False)
     assert engine._detect_init_system({"init_system": "openrc"}) == "openrc"
+
+
+def test_a_marker_the_user_may_not_look_into_counts_as_absent(monkeypatch):
+    """podman leaves /run at mode 700 on FreeBSD: fnas-cli runs as a user."""
+    engine = FreedomNASEngine.for_target("debian", profile_dir=PROFILES_DIR)
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path).startswith("/run/"):
+            raise PermissionError(13, "Permission denied", str(path))
+        if str(path) in ("/sbin/openrc", "/usr/sbin/openrc"):
+            return real_stat("/")
+        raise FileNotFoundError(2, "No such file or directory", str(path))
+
+    monkeypatch.setattr(os, "stat", stat)
+    assert engine._detect_init_system({}) == "openrc"
 
 
 class TestOutputListener:

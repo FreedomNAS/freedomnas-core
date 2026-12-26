@@ -348,17 +348,17 @@ class FreedomNASEngine:
         """
         import platform as _platform
 
-        if Path("/run/systemd/system").exists():
+        if os.path.exists("/run/systemd/system"):
             return "systemd"
-        if Path("/sbin/openrc").exists() or Path("/usr/sbin/openrc").exists():
+        if os.path.exists("/sbin/openrc") or os.path.exists("/usr/sbin/openrc"):
             return "openrc"
-        if Path("/sbin/runit").exists() or Path("/run/runit").exists():
+        if os.path.exists("/sbin/runit") or os.path.exists("/run/runit"):
             return "runit"
-        if Path("/usr/bin/s6-svscan").exists():
+        if os.path.exists("/usr/bin/s6-svscan"):
             return "s6"
-        if Path("/usr/bin/dinit").exists():
+        if os.path.exists("/usr/bin/dinit"):
             return "dinit"
-        if Path("/etc/rc.d").exists() and _platform.system() == "FreeBSD":
+        if os.path.exists("/etc/rc.d") and _platform.system() == "FreeBSD":
             return "bsd_rc"
 
         # Fallback: read from OS profile if present
