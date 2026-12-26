@@ -701,7 +701,7 @@ class FreedomNASEngine:
         self,
         category: str,
         action: str,
-        stdin_data: str,
+        stdin_data: Union[str, bytes],
         timeout: int = 30,
         **kwargs
     ) -> Tuple[str, str]:
@@ -715,7 +715,8 @@ class FreedomNASEngine:
         Args:
             category: Command category
             action: Action within the category
-            stdin_data: String to pipe to the process stdin
+            stdin_data: Text or bytes to pipe to the process stdin (bytes for
+                a raw key, which is not text and must arrive exactly as it is)
             timeout: Command timeout in seconds (default: 30)
             **kwargs: Template variables for the command
 
@@ -739,20 +740,25 @@ class FreedomNASEngine:
         if self.chroot_prefix:
             argv = shlex.split(self.chroot_prefix) + argv
         try:
+            raw = isinstance(stdin_data, bytes)
             result = subprocess.run(
                 argv,
                 input=stdin_data,
                 capture_output=True,
-                text=True,
+                text=not raw,
                 timeout=timeout,
             )
+            stdout, stderr = result.stdout, result.stderr
+            if raw:
+                stdout = stdout.decode(errors="replace")
+                stderr = stderr.decode(errors="replace")
             if result.returncode != 0:
                 raise CommandExecutionError(
                     f"Command failed with exit code {result.returncode}\n"
                     f"Command: {command}\n"
-                    f"Stderr: {result.stderr}"
+                    f"Stderr: {stderr}"
                 )
-            return result.stdout.strip(), result.stderr.strip()
+            return stdout.strip(), stderr.strip()
         except subprocess.TimeoutExpired:
             raise CommandExecutionError(
                 f"Command timed out after {timeout}s: {command}"

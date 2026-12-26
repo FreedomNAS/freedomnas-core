@@ -109,6 +109,11 @@ def cmd_unlock_pools(args) -> int:
         print("No locked ZFS pools found.")
         return 0
 
+    tty = args.tty
+    if args.console and not tty:
+        tty = engine.get_profile_value("system", "unlock_tty")
+    shown = None
+
     failed = []
     for pool in locked:
         print(f"Pool '{pool}' is locked -- trying USB key...", file=sys.stderr)
@@ -116,19 +121,50 @@ def cmd_unlock_pools(args) -> int:
             print(f"  OK  unlocked '{pool}' via USB key")
             continue
 
-        if args.tty:
-            print(f"  no USB key found -- prompting on {args.tty}", file=sys.stderr)
-            if unlocker.try_tty_unlock(pool, args.tty, timeout=args.tty_timeout):
+        if tty:
+            print(f"  no USB key found -- prompting on {tty}", file=sys.stderr)
+            if args.console and not args.tty and shown is None:
+                shown = _show_unlock_console(engine, pool, tty)
+            if unlocker.try_tty_unlock(pool, tty, timeout=args.tty_timeout):
                 print(f"  OK  unlocked '{pool}' via passphrase")
                 continue
 
         print(f"  FAIL  '{pool}' remains locked", file=sys.stderr)
         failed.append(pool)
 
+    if shown is not None:
+        engine.execute("system", "unlock_tty_back", check=False)
+        if shown:
+            shown.close()
+
     if failed:
         print(f"\n{len(failed)} pool(s) still locked: {', '.join(failed)}", file=sys.stderr)
         return 1
     return 0
+
+
+def _show_unlock_console(engine, pool: str, tty: str):
+    """
+    The passphrase is asked on a console of its own, which nothing else reads
+    (on the first one a login prompt reads the same keys), brought to the
+    front; the system console says where it is, for a system that cannot
+    switch to it by itself. The console is held open until the prompt is
+    over: FreeBSD's vt refuses to switch to one nobody has opened. Returns
+    what holds it open (False when it cannot be opened).
+    """
+    try:
+        holder = open(tty, "r")
+    except OSError:
+        holder = False
+    keys = engine.get_profile_value("system", "unlock_tty_keys")
+    try:
+        with open(engine.get_profile_value("system", "console"), "w") as console:
+            console.write(f"\nFreedomNAS: pool '{pool}' is encrypted and no USB key was found: "
+                          f"enter its Master Passphrase on {tty} ({keys}).\n")
+    except OSError:
+        pass
+    engine.execute("system", "unlock_tty_show", check=False)
+    return holder
 
 
 def cmd_grow_root_pool(_args) -> int:
@@ -557,6 +593,12 @@ def main() -> int:
         default=None,
         help="TTY device to prompt on if no USB key is found (e.g. /dev/console). "
              "Omit to skip the passphrase fallback entirely.",
+    )
+    unlock_parser.add_argument(
+        "--console",
+        action="store_true",
+        help="Prompt on the edition's unlock console (system.unlock_tty in the OS profile), "
+             "brought to the front while it waits. --tty overrides it.",
     )
     unlock_parser.add_argument(
         "--tty-timeout",

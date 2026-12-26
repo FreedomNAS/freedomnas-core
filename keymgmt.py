@@ -13,9 +13,11 @@ pools, analogous to LUKS2/systemd-cryptenroll keyslots:
     boot), one unwrapped by an operator-chosen Master Passphrase (TTY
     fallback). Each slot uses its own salt/nonce and scrypt KDF, so
     compromising one factor does not reveal the other or the pool key.
-  - Both unlock paths converge on the same engine action (zfs.load_key_file):
-    the raw key is written to a 0600 tmpfs file just long enough for
-    `zfs load-key -L file://...` to read it, then the file is shredded.
+  - Both unlock paths converge on the same engine action (zfs.load_key_prompt):
+    the raw key goes to `zfs load-key -L prompt` on its standard input, and a
+    new pool reads it the same way (keylocation=prompt). It is never written
+    to a file: on FreeBSD the runtime directory sits on the ZFS root disk,
+    where a deleted file can survive in old blocks and snapshots.
 
 All ZFS/OS operations delegate to FreedomNASEngine; no subprocess calls here.
 """
@@ -56,9 +58,10 @@ logger = logging.getLogger("FreedomNAS.KeyMgmt")
 
 # None means <config_dir>/keyslots from the OS profile; tests point it elsewhere.
 KEYSLOT_DIR: Optional[Path] = None
-RUNTIME_KEY_DIR = Path("/run/freedomnas")
 USB_KEY_FILENAME = "freedomnas.key"
-USB_MOUNTPOINT = Path("/run/freedomnas/usbkey")
+# None means the storage profile's media.key_mountpoint (inside run_dir); tests
+# point it elsewhere.
+USB_MOUNTPOINT: Optional[Path] = None
 KEYSLOT_PROPERTY = "org.freedomnas:keyslots"
 
 # scrypt cost parameters: ~32 MiB / attempt, appropriate for a boot-time
@@ -252,12 +255,15 @@ def removable_partitions(engine: FreedomNASEngine) -> List[str]:
 
 
 def load_raw_key(engine: FreedomNASEngine, dataset: str, raw_key: bytes) -> None:
-    """Load an unwrapped key into an encryption root. Raises on failure."""
-    keyfile = _write_transient_keyfile(dataset.replace("/", "_"), raw_key)
-    try:
-        engine.execute("zfs", "load_key_file", pool_name=dataset, keyfile_path=str(keyfile))
-    finally:
-        _shred(keyfile)
+    """Load an unwrapped key into an encryption root, on zfs's stdin. Raises on failure."""
+    engine.execute_with_stdin("zfs", "load_key_prompt", raw_key, dataset=dataset)
+
+
+def usb_mountpoint(engine: FreedomNASEngine) -> Path:
+    """Where a key stick is mounted while it is read or written: the profile's, private to root."""
+    if USB_MOUNTPOINT is not None:
+        return USB_MOUNTPOINT
+    return Path(engine.get_profile_value("media", "key_mountpoint"))
 
 
 # ----------------------------------------------------------------------
@@ -268,10 +274,9 @@ class PoolUnlocker:
     """
     Unlocks ZFS-native-encrypted pools using independent keyslots.
 
-    Secret material for the passphrase path never touches argv or a
-    subprocess pipe -- only the unwrapped raw pool key ever reaches disk,
-    and only transiently, in a 0600 tmpfs file that is shredded immediately
-    after `zfs load-key` reads it.
+    Secret material never touches argv or a file: the passphrase stays in
+    this process, and the unwrapped raw pool key reaches zfs only on its
+    standard input.
     """
 
     def __init__(self, engine: FreedomNASEngine):
@@ -340,32 +345,25 @@ class PoolUnlocker:
             logger.warning("Could not list removable media: %s", exc)
             return []
 
-        devices: List[str] = []
-        for line in stdout.splitlines():
-            fields = line.split()
-            if len(fields) < 3:
-                continue
-            name, removable, dev_type = fields[0], fields[1], fields[2]
-            if removable == "1" and dev_type == "part":
-                devices.append(f"/dev/{name}")
-        return devices
+        return [line.strip() for line in stdout.splitlines() if line.strip().startswith("/dev/")]
 
     def _read_usb_key(self, device: str) -> Optional[bytes]:
-        USB_MOUNTPOINT.mkdir(parents=True, exist_ok=True)
-        USB_MOUNTPOINT.chmod(0o700)
+        mountpoint = usb_mountpoint(self.engine)
+        mountpoint.mkdir(parents=True, exist_ok=True)
+        mountpoint.chmod(0o700)
         try:
-            self.engine.execute("media", "mount_ro", device=device, mountpoint=str(USB_MOUNTPOINT))
+            self.engine.execute("media", "mount_ro", device=device, mountpoint=str(mountpoint))
         except (CommandExecutionError, CommandTranslationError):
             return None
 
         try:
-            key_path = USB_MOUNTPOINT / USB_KEY_FILENAME
+            key_path = mountpoint / USB_KEY_FILENAME
             if not key_path.is_file():
                 return None
             return key_path.read_bytes()
         finally:
             try:
-                self.engine.execute("media", "unmount", mountpoint=str(USB_MOUNTPOINT), check=False)
+                self.engine.execute("media", "unmount", mountpoint=str(mountpoint), check=False)
             except (CommandExecutionError, CommandTranslationError):
                 pass
 
@@ -515,19 +513,15 @@ class PoolProvisioner:
         raw_key = secrets.token_bytes(_KEY_LEN)
         usb_key_bytes = secrets.token_bytes(_KEY_LEN)
 
-        keyfile = _write_transient_keyfile(pool_name, raw_key)
-        try:
-            self.engine.execute(
-                "zfs", "pool_create_encrypted",
-                pool_name=pool_name,
-                vdev_type=vdev_type,
-                devices=devices,
-                ashift=ashift,
-                compression=compression,
-                keyfile_path=str(keyfile),
-            )
-        finally:
-            _shred(keyfile)
+        self.engine.execute_with_stdin(
+            "zfs", "pool_create_encrypted", raw_key,
+            timeout=300,
+            pool_name=pool_name,
+            vdev_type=vdev_type,
+            devices=devices,
+            ashift=ashift,
+            compression=compression,
+        )
 
         store = KeyslotStore(pool_name)
         store.set_slot("passphrase", wrap_key(raw_key, master_passphrase.encode("utf-8")))
@@ -538,11 +532,12 @@ class PoolProvisioner:
             self._write_usb_key(device, usb_key_bytes)
 
     def _write_usb_key(self, device: str, key_bytes: bytes) -> None:
-        USB_MOUNTPOINT.mkdir(parents=True, exist_ok=True)
-        USB_MOUNTPOINT.chmod(0o700)
-        self.engine.execute("media", "mount_rw", device=device, mountpoint=str(USB_MOUNTPOINT))
+        mountpoint = usb_mountpoint(self.engine)
+        mountpoint.mkdir(parents=True, exist_ok=True)
+        mountpoint.chmod(0o700)
+        self.engine.execute("media", "mount_rw", device=device, mountpoint=str(mountpoint))
         try:
-            key_path = USB_MOUNTPOINT / USB_KEY_FILENAME
+            key_path = mountpoint / USB_KEY_FILENAME
             fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 _write_all(fd, key_bytes)
@@ -550,11 +545,11 @@ class PoolProvisioner:
             finally:
                 os.close(fd)
         finally:
-            self.engine.execute("media", "unmount", mountpoint=str(USB_MOUNTPOINT), check=False)
+            self.engine.execute("media", "unmount", mountpoint=str(mountpoint), check=False)
 
 
 # ----------------------------------------------------------------------
-# Transient tmpfs keyfile helpers, shared by unlock and provisioning
+# Writing the key stick
 # ----------------------------------------------------------------------
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -562,33 +557,3 @@ def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         view = view[os.write(fd, view):]
-
-
-def _write_transient_keyfile(pool_name: str, raw_key: bytes) -> Path:
-    RUNTIME_KEY_DIR.mkdir(parents=True, exist_ok=True)
-    RUNTIME_KEY_DIR.chmod(0o700)
-    keyfile = RUNTIME_KEY_DIR / f"{pool_name}.key"
-    fd = os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        _write_all(fd, raw_key)
-    finally:
-        os.close(fd)
-    return keyfile
-
-
-def _shred(path: Path) -> None:
-    """
-    Overwrite, then unlink — and unlink even if the overwrite failed: a raw
-    key left in /run is worse than one removed without being scrubbed.
-    """
-    try:
-        size = path.stat().st_size
-        with open(path, "r+b", buffering=0) as f:
-            _write_all(f.fileno(), secrets.token_bytes(size))
-            os.fsync(f.fileno())
-    except OSError:
-        pass
-    try:
-        path.unlink()
-    except OSError:
-        pass

@@ -20,10 +20,20 @@ class FakeEngine:
     def __init__(self, pools=(), keystatus=None, removable=(), failing=()):
         self.pools = list(pools)
         self.keystatus = keystatus or {}
-        self.removable = list(removable)  # (name, removable, type)
+        self.removable = list(removable)  # what the profile's list_removable prints, one path a line
         self.failing = set(failing)
         self.calls = []
+        self.stdin = []
         self.properties = {}
+
+    def execute_with_stdin(self, category, action, stdin_data, timeout=30, **kwargs):
+        self.calls.append((category, action, kwargs))
+        self.stdin.append((action, stdin_data))
+        if (category, action) in self.failing:
+            raise keymgmt.CommandExecutionError(f"{category}.{action} failed")
+        if (category, action) in (("zfs", "load_key_prompt"), ("zfs", "pool_create_encrypted")):
+            return "", ""
+        raise AssertionError(f"unexpected call: {category}.{action}")
 
     def execute(self, category, action, **kwargs):
         self.calls.append((category, action, kwargs))
@@ -35,7 +45,7 @@ class FakeEngine:
         if (category, action) == ("zfs", "pool_keystatus"):
             return self.keystatus.get(kwargs["pool_name"], "available"), ""
         if (category, action) == ("media", "list_removable"):
-            return "\n".join(f"{n} {r} {t}" for n, r, t in self.removable), ""
+            return "\n".join(self.removable), ""
         if (category, action) in (("media", "mount_ro"), ("media", "mount_rw")):
             return "", ""
         if (category, action) == ("media", "unmount"):
@@ -46,8 +56,7 @@ class FakeEngine:
         if (category, action) == ("zfs", "dataset_get_property"):
             value = self.properties.get((kwargs["dataset"], kwargs["property"]))
             return (f"{value}\tlocal" if value else "-\t-"), ""
-        if (category, action) in (("zfs", "load_key_file"), ("zfs", "mount_pool_auto"),
-                                   ("zfs", "pool_create_encrypted")):
+        if (category, action) == ("zfs", "mount_pool_auto"):
             return "", ""
         raise AssertionError(f"unexpected call: {category}.{action}")
 
@@ -55,12 +64,10 @@ class FakeEngine:
 @pytest.fixture
 def paths(tmp_path, monkeypatch):
     keyslot_dir = tmp_path / "keyslots"
-    runtime_dir = tmp_path / "run"
     usb_mount = tmp_path / "usbkey"
     monkeypatch.setattr(keymgmt, "KEYSLOT_DIR", keyslot_dir)
-    monkeypatch.setattr(keymgmt, "RUNTIME_KEY_DIR", runtime_dir)
     monkeypatch.setattr(keymgmt, "USB_MOUNTPOINT", usb_mount)
-    return keyslot_dir, runtime_dir, usb_mount
+    return keyslot_dir, tmp_path, usb_mount
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +170,7 @@ def test_usb_unlock_with_no_keyslot_configured(paths):
 
 def test_usb_unlock_with_matching_key(paths):
     _, _, usb_mount = paths
-    engine = FakeEngine(removable=[("sdb1", "1", "part")])
+    engine = FakeEngine(removable=["/dev/sdb1"])
     raw_key = os.urandom(32)
     usb_key_bytes = os.urandom(32)
     keymgmt.KeyslotStore("tank").set_slot("usb", keymgmt.wrap_key(raw_key, usb_key_bytes))
@@ -173,12 +180,12 @@ def test_usb_unlock_with_matching_key(paths):
 
     unlocker = keymgmt.PoolUnlocker(engine)
     assert unlocker.try_usb_unlock("tank") is True
-    assert any(c == "zfs" and a == "load_key_file" for c, a, _ in engine.calls)
+    assert any(c == "zfs" and a == "load_key_prompt" for c, a, _ in engine.calls)
 
 
 def test_usb_unlock_with_wrong_key(paths):
     _, _, usb_mount = paths
-    engine = FakeEngine(removable=[("sdb1", "1", "part")])
+    engine = FakeEngine(removable=["/dev/sdb1"])
     keymgmt.KeyslotStore("tank").set_slot(
         "usb", keymgmt.wrap_key(os.urandom(32), os.urandom(32))
     )
@@ -189,8 +196,8 @@ def test_usb_unlock_with_wrong_key(paths):
     assert unlocker.try_usb_unlock("tank") is False
 
 
-def test_usb_unlock_ignores_non_removable_partitions(paths):
-    engine = FakeEngine(removable=[("sda1", "0", "part"), ("sdb", "1", "disk")])
+def test_usb_unlock_takes_only_device_paths_from_the_listing(paths):
+    engine = FakeEngine(removable=["", "da0 is not a path", "  "])
     keymgmt.KeyslotStore("tank").set_slot(
         "usb", keymgmt.wrap_key(os.urandom(32), os.urandom(32))
     )
@@ -226,7 +233,7 @@ def test_tty_unlock_with_correct_passphrase(paths):
     os.close(master_fd)
     os.close(slave_fd)
     assert result["ok"] is True
-    assert any(c == "zfs" and a == "load_key_file" for c, a, _ in engine.calls)
+    assert any(c == "zfs" and a == "load_key_prompt" for c, a, _ in engine.calls)
 
 
 def test_tty_unlock_retries_after_wrong_passphrase(paths):
@@ -315,7 +322,7 @@ def test_tty_unlock_gives_up_when_nobody_answers(paths):
     assert not thread.is_alive(), "the prompt ignored its timeout"
     assert result["ok"] is False
     assert result["elapsed"] < 6
-    assert not any(c == "zfs" and a == "load_key_file" for c, a, _ in engine.calls)
+    assert not any(c == "zfs" and a == "load_key_prompt" for c, a, _ in engine.calls)
 
 
 def test_tty_unlock_with_no_passphrase_keyslot(paths):
@@ -370,29 +377,52 @@ def test_create_encrypted_pool_writes_usb_devices(paths, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Writing and removing key files
+# The raw key travels on stdin only
 # ---------------------------------------------------------------------------
 
-def test_key_files_are_written_whole_even_one_byte_at_a_time(paths, monkeypatch):
-    real_write = os.write
-    monkeypatch.setattr(keymgmt.os, "write", lambda fd, data: real_write(fd, bytes(data[:1])))
+def _files_holding(root, needle):
+    return [p for p in root.rglob("*") if p.is_file() and needle in p.read_bytes()]
+
+
+def test_a_raw_key_reaches_zfs_on_stdin_and_nowhere_else(paths):
+    _, tmp, _ = paths
+    engine = FakeEngine()
     raw_key = os.urandom(32)
 
-    keyfile = keymgmt._write_transient_keyfile("tank", raw_key)
+    keymgmt.load_raw_key(engine, "tank/data", raw_key)
 
-    assert keyfile.read_bytes() == raw_key
+    assert engine.stdin == [("load_key_prompt", raw_key)]
+    [(_, _, kwargs)] = engine.calls
+    assert kwargs == {"dataset": "tank/data"}
+    assert _files_holding(tmp, raw_key) == []
 
 
-def test_shred_removes_the_key_even_when_it_cannot_overwrite_it(tmp_path):
-    keyfile = tmp_path / "tank.key"
-    keyfile.write_bytes(os.urandom(32))
-    keyfile.chmod(0o400)
-    if os.geteuid() == 0:
-        pytest.skip("root can open a read-only file for writing")
+def test_a_new_pool_gets_its_key_on_stdin_and_nowhere_else(paths):
+    keyslot_dir, tmp, _ = paths
+    engine = FakeEngine()
+    keymgmt.PoolProvisioner(engine).create_encrypted_pool(
+        pool_name="tank", vdev_type="mirror", devices="/dev/sda /dev/sdb",
+        master_passphrase="correct horse battery staple",
+    )
 
-    keymgmt._shred(keyfile)
+    [(action, raw_key)] = engine.stdin
+    assert action == "pool_create_encrypted" and isinstance(raw_key, bytes) and len(raw_key) == 32
+    create = [k for c, a, k in engine.calls if a == "pool_create_encrypted"][0]
+    assert "keyfile_path" not in create and raw_key.hex() not in repr(create)
+    assert _files_holding(tmp, raw_key) == []
+    assert keymgmt.unwrap_key(keymgmt.KeyslotStore("tank").get_slot("passphrase"),
+                              b"correct horse battery staple") == raw_key
 
-    assert not keyfile.exists()
+
+def test_the_key_stick_is_mounted_where_the_profile_says(monkeypatch, tmp_path):
+    monkeypatch.setattr(keymgmt, "USB_MOUNTPOINT", None)
+
+    class Engine:
+        def get_profile_value(self, category, key):
+            assert (category, key) == ("media", "key_mountpoint")
+            return str(tmp_path / "run" / "usbkey")
+
+    assert keymgmt.usb_mountpoint(Engine()) == tmp_path / "run" / "usbkey"
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +471,7 @@ def test_the_usb_key_is_found_for_a_slot(paths):
     _, _, usb_mount = paths
     raw_key = os.urandom(32)
     slot = keymgmt.wrap_key(raw_key, b"stick-bytes")
-    engine = FakeEngine(removable=[("sdz1", "1", "part")])
+    engine = FakeEngine(removable=["/dev/sdz1"])
     usb_mount.mkdir(parents=True)
     (usb_mount / keymgmt.USB_KEY_FILENAME).write_bytes(b"stick-bytes")
     assert keymgmt.PoolUnlocker(engine).find_usb_key(slot) == raw_key

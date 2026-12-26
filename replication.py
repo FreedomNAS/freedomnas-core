@@ -20,17 +20,19 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 try:
-    from freedomnas import datasets, pool_import, snapshots
+    from freedomnas import datasets, paths, pool_import, snapshots
     from freedomnas.engine import CommandExecutionError, CommandTranslationError
 except ImportError:  # running from the repository, not from the package
     import datasets  # type: ignore
+    import paths  # type: ignore
     import pool_import  # type: ignore
     import snapshots  # type: ignore
     from engine import CommandExecutionError, CommandTranslationError  # type: ignore
 
 logger = logging.getLogger("FreedomNAS.Replication")
 
-RUN_DIR = Path("/run/freedomnas/replication")
+# None means <run_dir>/replication from the OS profile; tests point it elsewhere.
+RUN_DIR: Optional[Path] = None
 JOB_TIMEOUT = 7 * 24 * 3600
 
 SEND_FLAGS = {"replicate": "-R", "raw": "-w", "compressed": "-c", "large_blocks": "-L",
@@ -175,9 +177,10 @@ class Job:
         self.started = time.time()
         self.finished: Optional[float] = None
         self.cancelled = False
-        RUN_DIR.mkdir(parents=True, exist_ok=True)
-        self.pid_file = RUN_DIR / f"{self.id}.pid"
-        self.progress_file = RUN_DIR / f"{self.id}.progress"
+        run_dir = RUN_DIR or paths.run_dir(engine) / "replication"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self.pid_file = run_dir / f"{self.id}.pid"
+        self.progress_file = run_dir / f"{self.id}.progress"
         for f in (self.pid_file, self.progress_file):
             if f.exists():
                 f.unlink()

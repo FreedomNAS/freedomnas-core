@@ -73,9 +73,6 @@ class FakeEngine:
         if action == "dataset_get_property":
             value = getattr(self, "keyslots", None)
             return (f"{value}\tlocal" if value else "-\t-"), ""
-        if action == "load_key_file":
-            self.unlocked.add(kw["pool_name"].split("/", 1)[1] if "/" in kw["pool_name"] else "")
-            return "", ""
         if action == "pool_export":
             self.unlocked.clear()
         if action == "pool_importable":
@@ -92,6 +89,7 @@ class FakeEngine:
 
     def execute_with_stdin(self, category, action, stdin, timeout=30, **kw):
         self.calls.append((action, kw))
+        self.stdin = stdin
         if self.wrong_key:
             raise CommandExecutionError("Incorrect key provided")
         self.unlocked.add(kw["dataset"].split("/", 1)[1] if "/" in kw["dataset"] else "")
@@ -309,7 +307,6 @@ RAW_KEY = b"k" * 32
 @pytest.fixture
 def raw_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(keymgmt, "KEYSLOT_DIR", tmp_path / "keyslots")
-    monkeypatch.setattr(keymgmt, "RUNTIME_KEY_DIR", tmp_path / "run")
     slots = {"pool": "tank", "slots": {
         "passphrase": keymgmt.wrap_key(RAW_KEY, b"master passphrase"),
         "usb": keymgmt.wrap_key(RAW_KEY, b"stick-secret"),
