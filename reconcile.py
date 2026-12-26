@@ -1033,7 +1033,7 @@ class ReconciliationEngine:
                 groups=groups,
                 uid=uid,
                 gid=user.get("gid", ""),
-                shell=user.get("shell", "/bin/bash"),
+                shell=user.get("shell") or "",
             )
             logger.info("Created user: %s%s", username, f" (uid {uid})" if uid else "")
             if isinstance(user.get("gid"), int):

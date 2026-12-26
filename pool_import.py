@@ -407,7 +407,7 @@ def foreign_users(config: Dict) -> List[Dict]:
                 "username": user["username"],
                 "uid": user.get("uid"),
                 "groups": list(user.get("groups") or []),
-                "shell": user.get("shell") or "/bin/bash",
+                "shell": user.get("shell"),
                 "admin": bool(user.get("admin")),
             })
     return users
